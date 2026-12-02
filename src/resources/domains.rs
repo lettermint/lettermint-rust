@@ -107,6 +107,86 @@ impl Domains {
             .await
     }
 
+    /// Starts the managed DKIM upgrade of a `legacy_txt` domain. The response lists two new DKIM
+    /// CNAME records with `verification_scope` `migration`; add them to your DNS. The current
+    /// DKIM TXT record keeps signing until the upgrade completes. `dkim_transition` shows the
+    /// progress: when its `state` is `ready_to_activate`, call
+    /// [`activate_dkim_upgrade`](Self::activate_dkim_upgrade).
+    ///
+    /// Calling this again returns the upgrade that is in progress (HTTP 202). A domain that
+    /// already uses managed DKIM returns HTTP 200 and nothing changes; both decode the same way.
+    /// A domain that cannot be upgraded is an [`Error::Validation`](crate::Error::Validation)
+    /// with the code `DKIM_UPGRADE_UNAVAILABLE`.
+    pub async fn start_dkim_upgrade(&self, domain_id: &str) -> Result<DomainMutationResponse> {
+        self.client
+            .call::<ops::StartDomainDkimUpgrade>(
+                "domains.start_dkim_upgrade",
+                &[domain_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Activates the managed DKIM upgrade. Lettermint checks both DKIM CNAME records again, then
+    /// starts a grace period in which both keys are published. The upgrade completes at
+    /// `dkim_transition.completes_after`, and `dkim_mode` then changes to `managed_cname`; after
+    /// that you can remove the old DKIM TXT record.
+    ///
+    /// Calling this again during the grace period, or after the upgrade completed, returns HTTP
+    /// 200 and nothing changes. Without an upgrade, or before both records are verified, it is an
+    /// [`Error::Validation`](crate::Error::Validation) with the code `NO_DKIM_UPGRADE` or
+    /// `DKIM_UPGRADE_NOT_READY`.
+    pub async fn activate_dkim_upgrade(&self, domain_id: &str) -> Result<DomainMutationResponse> {
+        self.client
+            .call::<ops::ActivateDomainDkimUpgrade>(
+                "domains.activate_dkim_upgrade",
+                &[domain_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Cancels the managed DKIM upgrade and removes its DKIM CNAME records. The domain keeps its
+    /// DKIM TXT record. Without an upgrade in progress nothing changes, and a key rotation is
+    /// never cancelled. After the grace period started, it is an
+    /// [`Error::Validation`](crate::Error::Validation) with the code
+    /// `DKIM_UPGRADE_IN_GRACE_PERIOD`.
+    pub async fn cancel_dkim_upgrade(&self, domain_id: &str) -> Result<DomainMutationResponse> {
+        self.client
+            .call::<ops::CancelDomainDkimUpgrade>(
+                "domains.cancel_dkim_upgrade",
+                &[domain_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Starts a key rotation for a domain with managed DKIM (HTTP 202). The DKIM CNAME records
+    /// stay the same, so no DNS change is needed. Lettermint publishes the new key, then keeps
+    /// both keys published during a grace period. Lettermint also rotates keys on a schedule, so
+    /// you only need this to replace a key early.
+    ///
+    /// Calling this again during a rotation returns the rotation in progress. A domain without
+    /// managed DKIM is an [`Error::Validation`](crate::Error::Validation) with the code
+    /// `DKIM_ROTATION_UNAVAILABLE`.
+    pub async fn rotate_dkim_key(&self, domain_id: &str) -> Result<DomainMutationResponse> {
+        self.client
+            .call::<ops::RotateDomainDkimKey>(
+                "domains.rotate_dkim_key",
+                &[domain_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
     /// Replaces the projects that may send from the domain.
     pub async fn update_projects(
         &self,
