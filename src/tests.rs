@@ -238,6 +238,15 @@ async fn every_operation_is_reachable() {
     let _ = deliveries.retrieve("w", "x").await;
     let _ = deliveries.retry("w", "x").await;
 
+    // Added by the next PR in this stack (the inbound rules of a route). Remove each entry when
+    // its method lands; an entry that is reached fails the test.
+    const PENDING: &[&str] = &[
+        "GET /routes/{routeId}/inbound-rules",
+        "POST /routes/{routeId}/inbound-rules",
+        "PATCH /routes/{routeId}/inbound-rules/{ruleId}",
+        "DELETE /routes/{routeId}/inbound-rules/{ruleId}",
+    ];
+
     let reached: BTreeSet<String> = recorder
         .0
         .lock()
@@ -249,10 +258,18 @@ async fn every_operation_is_reachable() {
         .iter()
         .map(|operation| operation.key.to_owned())
         .collect();
-    assert_eq!(table.len(), 86);
-    let missing: Vec<_> = table.difference(&reached).collect();
+    assert_eq!(table.len(), 90);
+    let pending: BTreeSet<String> = PENDING.iter().map(|key| (*key).to_owned()).collect();
+    assert!(pending.is_subset(&table), "unknown pending: {pending:?}");
+    let reached_pending: Vec<_> = pending.intersection(&reached).collect();
+    assert!(
+        reached_pending.is_empty(),
+        "reachable, remove from PENDING: {reached_pending:?}"
+    );
+    let expected: BTreeSet<String> = table.difference(&pending).cloned().collect();
+    let missing: Vec<_> = expected.difference(&reached).collect();
     assert!(missing.is_empty(), "not reachable: {missing:?}");
-    assert_eq!(reached, table);
+    assert_eq!(reached, expected);
 }
 
 #[test]

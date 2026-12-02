@@ -492,6 +492,41 @@ lettermint.team().delete_role(&role.id, &query).await?;
 
 `webhooks().deliveries().retry(webhook_id, delivery_id)` sends a delivery's original payload to the webhook again now. The retry counts as a delivery attempt; if it fails with a retryable error, automatic retries continue.
 
+Inbound routes hold messages that contain malware in quarantine. `inbound_quarantine_malware: Some(Some(false))` turns that off: such messages are then processed like others, and the `message.inbound` webhook still names the malware. `inbound_unmatched_action` decides what happens to messages that no inbound rule matches: `SpamFilter` (the default) lets the spam threshold decide, `Quarantine` holds them and `Reject` refuses them during SMTP with a 550 reply. A message with malware has `malware` set, with the signatures and what each one says about the malware. `stats().retrieve` returns `totals.complaint_rate`: spam complaints per delivered email, as a fraction:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::{GetStatsQuery, InboundUnmatchedAction, UpdateRouteData};
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+lettermint
+    .routes()
+    .update(
+        "route-id",
+        &UpdateRouteData {
+            inbound_quarantine_malware: Some(Some(true)),
+            inbound_unmatched_action: Some(Some(InboundUnmatchedAction::Reject)),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+let message = lettermint.messages().retrieve("message-id").await?;
+if let Some(malware) = &message.malware {
+    for detection in &malware.detections {
+        println!("{} {} {:?}", detection.signature, detection.kind, detection.family);
+    }
+}
+
+let stats = lettermint
+    .stats()
+    .retrieve(&GetStatsQuery { from: "2026-11-01".into(), to: "2026-11-30".into(), ..Default::default() })
+    .await?;
+println!("{:?}", stats.totals.complaint_rate); // Some(Some(0.002)) is 0.2%; Some(None) when nothing was delivered to providers that report complaints
+# Ok(())
+# }
+```
+
 Request types that have required enum fields have a `new` constructor with the required fields, for example `StoreRouteData::new("Inbound", RouteType::Inbound)`.
 
 ### Query parameters and pagination
