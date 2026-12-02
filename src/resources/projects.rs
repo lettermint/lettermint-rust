@@ -5,10 +5,11 @@ use crate::generated::types::{
     GetProjectQuery, GetReportForwardingResponse, ListProjectApiTokensQuery,
     ListProjectApiTokensResponse, ListProjectsQuery, ListProjectsResponse, MessageResponse,
     ProjectApiToken, ProjectApiTokenCreatedResponse, ProjectCreatedData, ProjectData,
-    ProjectListData, ProjectMutationResponse, ReportForwardingRequest,
-    ResendReportForwardingCodeResponse, RotateProjectTokenResponse, StoreProjectApiTokenData,
-    StoreProjectData, UpdateProjectData, UpdateReportForwardingResponse,
-    VerifyReportForwardingRequest, VerifyReportForwardingResponse,
+    ProjectListData, ProjectMutationResponse, ProjectTrackingDomain,
+    ProjectTrackingDomainMutationResponse, ProjectTrackingDomainVerificationResponse,
+    ReportForwardingRequest, ResendReportForwardingCodeResponse, RotateProjectTokenResponse,
+    StoreProjectApiTokenData, StoreProjectData, UpdateProjectData, UpdateProjectTrackingDomainData,
+    UpdateReportForwardingResponse, VerifyReportForwardingRequest, VerifyReportForwardingResponse,
 };
 use crate::pagination::Paginator;
 use crate::transport::CallOptions;
@@ -32,7 +33,15 @@ pub struct ProjectApiTokens {
     client: Lettermint,
 }
 
-super::opaque_debug!(Projects, ReportForwarding, ProjectApiTokens);
+/// The custom tracking domain of a project: the domain that its open and click tracking links
+/// use instead of the Lettermint tracking domain. Team token. Returned by
+/// [`Projects::tracking_domain`].
+#[derive(Clone)]
+pub struct TrackingDomain {
+    client: Lettermint,
+}
+
+super::opaque_debug!(Projects, ReportForwarding, ProjectApiTokens, TrackingDomain);
 
 impl Projects {
     pub(crate) fn new(client: Lettermint) -> Self {
@@ -49,6 +58,13 @@ impl Projects {
     /// The Project API tokens of a project.
     pub fn api_tokens(&self) -> ProjectApiTokens {
         ProjectApiTokens {
+            client: self.client.clone(),
+        }
+    }
+
+    /// The custom tracking domain of a project.
+    pub fn tracking_domain(&self) -> TrackingDomain {
+        TrackingDomain {
             client: self.client.clone(),
         }
     }
@@ -273,6 +289,83 @@ impl ReportForwarding {
         self.client
             .call::<ops::ResendReportForwardingCode>(
                 "projects.report_forwarding.resend_code",
+                &[project_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+}
+
+impl TrackingDomain {
+    /// The custom tracking domain of a project and whether its CNAME record is verified.
+    /// `domain` is `None` when the project uses the Lettermint tracking domain.
+    pub async fn retrieve(&self, project_id: &str) -> Result<ProjectTrackingDomain> {
+        self.client
+            .call::<ops::GetProjectTrackingDomain>(
+                "projects.tracking_domain.retrieve",
+                &[project_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Sets or replaces the custom tracking domain. Add a CNAME record for the domain that
+    /// points to `data.cname_target`. Tracking links keep using the Lettermint tracking domain
+    /// until the record is verified, which Lettermint checks in the background; use
+    /// [`verify`](Self::verify) to check it now.
+    ///
+    /// A domain that another project in your team already uses keeps its verification. A domain
+    /// that another team uses is rejected. Custom tracking domains need a plan that includes
+    /// them.
+    pub async fn update(
+        &self,
+        project_id: &str,
+        body: &UpdateProjectTrackingDomainData,
+    ) -> Result<ProjectTrackingDomainMutationResponse> {
+        self.client
+            .call::<ops::UpdateProjectTrackingDomain>(
+                "projects.tracking_domain.update",
+                &[project_id],
+                &(),
+                Some(body),
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Removes the custom tracking domain (HTTP 204). Tracking links use the Lettermint tracking
+    /// domain again. Other projects in your team that use the same domain keep it.
+    pub async fn delete(&self, project_id: &str) -> Result<()> {
+        self.client
+            .call::<ops::DeleteProjectTrackingDomain>(
+                "projects.tracking_domain.delete",
+                &[project_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Checks the CNAME record of the custom tracking domain now.
+    ///
+    /// When the record is missing, points to another target or the DNS lookup failed, or the
+    /// project has no custom tracking domain, the API answers 422 and this returns an
+    /// [`Error::Validation`](crate::Error::Validation). The error's
+    /// [`body`](crate::ApiError::body) then has the shape of a successful check, so it decodes
+    /// into [`ProjectTrackingDomainVerificationResponse`] (`found_cname`, `expected_cname`,
+    /// `temporary_error`). `temporary_error` is `true` when the lookup failed; try again later.
+    pub async fn verify(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectTrackingDomainVerificationResponse> {
+        self.client
+            .call::<ops::VerifyProjectTrackingDomain>(
+                "projects.tracking_domain.verify",
                 &[project_id],
                 &(),
                 None,

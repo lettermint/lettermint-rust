@@ -328,6 +328,7 @@ let html = lettermint.messages().html("message-id").await?;
 | `projects()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `rotate_token` (deprecated by the API) |
 | `projects().report_forwarding()` | `retrieve`, `update`, `delete`, `verify`, `resend_code` |
 | `projects().api_tokens()` | `list(project_id, ..)`, `iterate(project_id, ..)`, `create(project_id, ..)`, `delete(project_id, token_id)` |
+| `projects().tracking_domain()` | `retrieve(project_id)`, `update(project_id, ..)`, `delete(project_id)`, `verify(project_id)` |
 | `routes()` | `list(project_id, ..)`, `iterate(project_id, ..)`, `create(project_id, ..)`, `retrieve`, `update`, `delete`, `verify_inbound_domain` |
 | `stats()` | `retrieve` |
 | `suppressions()` | `list`, `iterate`, `create`, `delete` |
@@ -382,6 +383,38 @@ let created = lettermint
 let token = created.data.token; // the token's value, shown once: store it now
 lettermint.projects().api_tokens().delete("project-id", &created.data.id).await?;
 # let _ = token;
+# Ok(())
+# }
+```
+
+`projects().tracking_domain()` manages the custom domain that a project's open and click tracking links use. `retrieve` returns the domain and whether its CNAME record is verified; `domain` is `None` when the project uses the Lettermint tracking domain. `update` sets or replaces the domain: add a CNAME record for it that points to `cname_target`. Tracking links keep using the Lettermint tracking domain until the record is verified, which Lettermint checks in the background. Custom tracking domains need a plan that includes them. `delete` goes back to the Lettermint tracking domain. `verify` checks the CNAME record now; when the record is missing, points elsewhere or the DNS lookup failed, it returns an `Error::Validation` whose `body()` has the same shape as a successful check:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::Error;
+use lettermint::types::{ProjectTrackingDomainVerificationResponse, UpdateProjectTrackingDomainData};
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let tracking = lettermint.projects().tracking_domain();
+let updated = tracking
+    .update("project-id", &UpdateProjectTrackingDomainData { domain: "track.acme.com".into() })
+    .await?;
+println!("Add a CNAME record for track.acme.com that points to {}", updated.data.cname_target);
+
+match tracking.verify("project-id").await {
+    Ok(result) => println!("verified: {}", result.data.verified),
+    Err(Error::Validation(error)) => {
+        if let Some(Ok(result)) = error
+            .body()
+            .map(|body| serde_json::from_value::<ProjectTrackingDomainVerificationResponse>(body.clone()))
+        {
+            println!("{} {:?} {}", result.message, result.data.found_cname, result.data.temporary_error);
+        }
+    }
+    Err(error) => return Err(error),
+}
+
+tracking.delete("project-id").await?; // back to the Lettermint tracking domain
 # Ok(())
 # }
 ```

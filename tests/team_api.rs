@@ -9,8 +9,9 @@ use lettermint::types::{
     GetStatsQuery, ListDomainsQuery, ListDomainsQuerySortItem, ListProjectApiTokensQuery,
     ListProjectApiTokensQuerySortItem, ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem,
     ListTeamInvitesQuery, ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageStatus,
-    ProjectAccessScope, RbacPermission, RescheduleMessageRequest, ResendMessageRequest,
-    StoreDomainData, StoreProjectApiTokenData, StoreTeamApiTokenData, UpdateTeamApiTokenData,
+    ProjectAccessScope, ProjectTrackingDomainVerificationResponse, RbacPermission,
+    RescheduleMessageRequest, ResendMessageRequest, StoreDomainData, StoreProjectApiTokenData,
+    StoreTeamApiTokenData, UpdateProjectTrackingDomainData, UpdateTeamApiTokenData,
     UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData,
 };
 use lettermint::{Error, SendOptions};
@@ -1757,6 +1758,227 @@ async fn team_api_tokens_check_their_path_parameters_and_token() {
         .team()
         .api_tokens()
         .create(&Default::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("team_token"), "{error}");
+    assert_eq!(transport.count(), 0);
+}
+
+fn tracking_domain(domain: Option<&str>, verified: bool) -> Value {
+    json!({"domain": domain, "verified": verified, "active": verified, "verified_at": if verified { json!("2026-11-20T10:00:00Z") } else { Value::Null }, "last_verification_at": null, "cname_target": "track.lettermint.test"})
+}
+
+#[tokio::test]
+async fn tracking_domain_retrieve_update_and_delete() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(200, tracking_domain(None, false)));
+    let current = client
+        .projects()
+        .tracking_domain()
+        .retrieve("p/1")
+        .await
+        .unwrap();
+    assert_eq!(current.domain, None);
+    assert!(!current.verified);
+    assert!(!current.active);
+    assert_eq!(current.verified_at, None);
+    assert_eq!(current.cname_target, "track.lettermint.test");
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::GET);
+    assert_eq!(target(&request), "/projects/p%2F1/tracking-domain");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+
+    transport.reply(Reply::json(
+        200,
+        json!({"data": tracking_domain(Some("track.acme.com"), false), "message": "Tracking domain updated."}),
+    ));
+    let updated = client
+        .projects()
+        .tracking_domain()
+        .update(
+            "p1",
+            &UpdateProjectTrackingDomainData {
+                domain: "track.acme.com".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.message, "Tracking domain updated.");
+    assert_eq!(updated.data.domain.as_deref(), Some("track.acme.com"));
+    assert!(!updated.data.verified);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::PUT);
+    assert_eq!(target(&request), "/projects/p1/tracking-domain");
+    assert_team_auth(&request);
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(body_json(&request), json!({"domain": "track.acme.com"}));
+
+    transport.reply(Reply::empty(204));
+    client
+        .projects()
+        .tracking_domain()
+        .delete("p1")
+        .await
+        .unwrap();
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::DELETE);
+    assert_eq!(target(&request), "/projects/p1/tracking-domain");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+
+    // Get project includes the tracking domain.
+    transport.reply(Reply::json(
+        200,
+        json!({"id": "p1", "name": "Production", "delivery_mode": "live", "smtp_enabled": false, "redact_email_content": false, "default_route_id": null, "token_generated_at": null, "token_last_used_at": null, "token_last_used_ip": null, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z", "tracking_domain": tracking_domain(Some("track.acme.com"), true)}),
+    ));
+    let project = client
+        .projects()
+        .retrieve("p1", &Default::default())
+        .await
+        .unwrap();
+    let domain = project.tracking_domain.unwrap();
+    assert_eq!(domain.domain.as_deref(), Some("track.acme.com"));
+    assert!(domain.verified);
+    assert!(domain.active);
+    assert_eq!(domain.verified_at.as_deref(), Some("2026-11-20T10:00:00Z"));
+}
+
+#[tokio::test]
+async fn tracking_domain_verify_decodes_both_outcomes() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(
+        200,
+        json!({"data": {"domain": "track.acme.com", "verified": true, "verified_at": "2026-11-20T10:00:00Z", "expected_cname": "track.lettermint.test", "found_cname": "track.lettermint.test", "temporary_error": false}, "message": "Tracking domain verified."}),
+    ));
+    let verified = client
+        .projects()
+        .tracking_domain()
+        .verify("p1")
+        .await
+        .unwrap();
+    assert!(verified.data.verified);
+    assert_eq!(
+        verified.data.found_cname.as_deref(),
+        Some("track.lettermint.test")
+    );
+    assert_eq!(verified.message, "Tracking domain verified.");
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/projects/p1/tracking-domain/verify");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+    assert_eq!(header(&request, "content-type"), None);
+
+    // A failed check is a 422 with the same shape.
+    transport.reply(Reply::json(
+        422,
+        json!({"data": {"domain": "track.acme.com", "verified": false, "verified_at": null, "expected_cname": "track.lettermint.test", "found_cname": null, "temporary_error": true}, "message": "The DNS lookup failed. Try again later."}),
+    ));
+    let error = client
+        .projects()
+        .tracking_domain()
+        .verify("p1")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(error.status(), Some(422));
+    let body = error.api_error().unwrap().body().unwrap().clone();
+    let result: ProjectTrackingDomainVerificationResponse = serde_json::from_value(body).unwrap();
+    assert!(!result.data.verified);
+    assert!(result.data.temporary_error);
+    assert_eq!(result.data.found_cname, None);
+    assert_eq!(result.data.expected_cname, "track.lettermint.test");
+    assert_eq!(result.message, "The DNS lookup failed. Try again later.");
+}
+
+#[tokio::test]
+async fn tracking_domain_errors_map_to_the_error_variants() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(
+        422,
+        json!({"message": "The domain has already been taken.", "errors": {"domain": ["The domain has already been taken."]}}),
+    ));
+    let error = client
+        .projects()
+        .tracking_domain()
+        .update(
+            "p1",
+            &UpdateProjectTrackingDomainData {
+                domain: "track.acme.com".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(
+        error.api_error().unwrap().errors().unwrap()["domain"],
+        ["The domain has already been taken."]
+    );
+
+    transport.reply(Reply::json(
+        403,
+        json!({"message": "Your plan does not include custom tracking domains."}),
+    ));
+    let error = client
+        .projects()
+        .tracking_domain()
+        .update(
+            "p1",
+            &UpdateProjectTrackingDomainData {
+                domain: "track.acme.com".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Permission(_)), "{error:?}");
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client
+        .projects()
+        .tracking_domain()
+        .retrieve("missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn tracking_domain_checks_its_path_parameters_and_token() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    for id in ["", ".", ".."] {
+        let tracking = client.projects().tracking_domain();
+        let errors = [
+            tracking.retrieve(id).await.map(|_| ()).unwrap_err(),
+            tracking
+                .update(id, &Default::default())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            tracking.delete(id).await.unwrap_err(),
+            tracking.verify(id).await.map(|_| ()).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+            assert!(error.to_string().contains("`project_id`"), "{error}");
+        }
+    }
+
+    let error = sending_client(&transport)
+        .projects()
+        .tracking_domain()
+        .retrieve("p1")
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Config(_)), "{error:?}");
