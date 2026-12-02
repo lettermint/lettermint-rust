@@ -334,7 +334,7 @@ let html = lettermint.messages().html("message-id").await?;
 | `team()` | `retrieve`, `update`, `usage`, `roles`, `retrieve_role`, `create_role`, `update_role`, `delete_role`, `duplicate_role` |
 | `team().members()` | `list`, `iterate`, `retrieve`, `update_assignment`, `remove` |
 | `team().invites()` | `list`, `iterate`, `retrieve`, `create`, `update`, `revoke` |
-| `team().api_tokens()` | `list`, `iterate`, `create`, `delete(token_id)` |
+| `team().api_tokens()` | `list`, `iterate`, `create`, `update(token_id, ..)`, `delete(token_id)` |
 | `webhooks()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `test`, `regenerate_secret` |
 | `webhooks().deliveries()` | `list(webhook_id, ..)`, `iterate(webhook_id, ..)`, `retrieve(webhook_id, delivery_id)`, `retry(webhook_id, delivery_id)` |
 | (the client) | `ping`, `analytics`, `analytics_pages`, `blocked_file_types` |
@@ -377,6 +377,29 @@ let created = lettermint
 let token = created.data.token; // the token's value, shown once: store it now
 lettermint.team().api_tokens().delete(&created.data.id).await?;
 # let _ = token;
+# Ok(())
+# }
+```
+
+`team().api_tokens().update(token_id, ..)` renames a token or replaces its abilities; fields that are `None` stay unchanged. The requesting token can only change tokens whose abilities it also has, and only to abilities it has. To add abilities, the changed token must be limited to the requesting token's IP allowlist and must not expire after it; otherwise the API answers 403 (`Error::Permission`, code `ABILITY_NOT_HELD` or `TOKEN_EXCEEDS_REQUESTER`). The response is the token without its value:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::UpdateTeamApiTokenData;
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let updated = lettermint
+    .team()
+    .api_tokens()
+    .update(
+        "token-id",
+        &UpdateTeamApiTokenData {
+            name: Some("Deploy (production)".into()),
+            abilities: Some(vec!["read:domains".into()]),
+        },
+    )
+    .await?;
+println!("{} {:?}", updated.name, updated.abilities);
 # Ok(())
 # }
 ```
