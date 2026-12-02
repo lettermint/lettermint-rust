@@ -9,8 +9,8 @@ use crate::generated::types::{
     MessageResponse, StatsData, StoreSuppressionData, StoreTeamApiTokenData,
     SuppressedRecipientData, SuppressionStoreResponse, TeamApiToken, TeamApiTokenCreatedResponse,
     TeamData, TeamInviteData, TeamMemberData, TeamMutationResponse, TeamRoleData,
-    TeamRoleListResponse, TeamUsageDetailData, UpdateTeamData, UpdateTeamInviteData,
-    UpdateTeamMemberAssignmentData, UpdateTeamRoleData,
+    TeamRoleListResponse, TeamUsageDetailData, UpdateTeamApiTokenData, UpdateTeamData,
+    UpdateTeamInviteData, UpdateTeamMemberAssignmentData, UpdateTeamRoleData,
 };
 use crate::pagination::Paginator;
 use crate::transport::CallOptions;
@@ -440,6 +440,28 @@ impl TeamApiTokens {
             .call::<ops::CreateTeamApiToken>(
                 "team.api_tokens.create",
                 &[],
+                &(),
+                Some(body),
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Renames a Team API token or replaces its abilities. Fields that are `None` are left out
+    /// and stay unchanged; `abilities` replaces the token's complete list. The requesting token
+    /// can only change tokens whose abilities it also has, and only to abilities it has. To add
+    /// abilities, the changed token must be limited to the requesting token's IP allowlist and
+    /// must not expire after it; otherwise the API answers 403 (`ABILITY_NOT_HELD`,
+    /// `TOKEN_EXCEEDS_REQUESTER`). The response is the token without its value.
+    pub async fn update(
+        &self,
+        token_id: &str,
+        body: &UpdateTeamApiTokenData,
+    ) -> Result<TeamApiToken> {
+        self.client
+            .call::<ops::UpdateTeamApiToken>(
+                "team.api_tokens.update",
+                &[token_id],
                 &(),
                 Some(body),
                 CallOptions::default(),

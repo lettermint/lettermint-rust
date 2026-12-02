@@ -211,6 +211,7 @@ async fn every_operation_is_reachable() {
     let _ = team_tokens.list(&Default::default()).await;
     let _ = team_tokens.iterate(&Default::default()).next().await;
     let _ = team_tokens.create(&Default::default()).await;
+    let _ = team_tokens.update("t", &Default::default()).await;
     let _ = team_tokens.delete("t").await;
 
     let webhooks = client.webhooks();
@@ -228,6 +229,19 @@ async fn every_operation_is_reachable() {
     let _ = deliveries.retrieve("w", "x").await;
     let _ = deliveries.retry("w", "x").await;
 
+    // Added by the next PRs in this stack (DKIM upgrade and rotation, the project tracking
+    // domain). Remove each entry when its method lands; an entry that is reached fails the test.
+    const PENDING: &[&str] = &[
+        "POST /domains/{domainId}/dkim/upgrade",
+        "DELETE /domains/{domainId}/dkim/upgrade",
+        "POST /domains/{domainId}/dkim/upgrade/activate",
+        "POST /domains/{domainId}/dkim/rotate",
+        "GET /projects/{projectId}/tracking-domain",
+        "PUT /projects/{projectId}/tracking-domain",
+        "DELETE /projects/{projectId}/tracking-domain",
+        "POST /projects/{projectId}/tracking-domain/verify",
+    ];
+
     let reached: BTreeSet<String> = recorder
         .0
         .lock()
@@ -239,10 +253,18 @@ async fn every_operation_is_reachable() {
         .iter()
         .map(|operation| operation.key.to_owned())
         .collect();
-    assert_eq!(table.len(), 77);
-    let missing: Vec<_> = table.difference(&reached).collect();
+    assert_eq!(table.len(), 86);
+    let pending: BTreeSet<String> = PENDING.iter().map(|key| (*key).to_owned()).collect();
+    assert!(pending.is_subset(&table), "unknown pending: {pending:?}");
+    let reached_pending: Vec<_> = pending.intersection(&reached).collect();
+    assert!(
+        reached_pending.is_empty(),
+        "reachable, remove from PENDING: {reached_pending:?}"
+    );
+    let expected: BTreeSet<String> = table.difference(&pending).cloned().collect();
+    let missing: Vec<_> = expected.difference(&reached).collect();
     assert!(missing.is_empty(), "not reachable: {missing:?}");
-    assert_eq!(reached, table);
+    assert_eq!(reached, expected);
 }
 
 #[test]

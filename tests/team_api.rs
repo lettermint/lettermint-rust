@@ -9,8 +9,8 @@ use lettermint::types::{
     ListProjectApiTokensQuerySortItem, ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem,
     ListTeamInvitesQuery, ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageStatus,
     ProjectAccessScope, RbacPermission, RescheduleMessageRequest, ResendMessageRequest,
-    StoreDomainData, StoreProjectApiTokenData, StoreTeamApiTokenData, UpdateTeamInviteData,
-    UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData,
+    StoreDomainData, StoreProjectApiTokenData, StoreTeamApiTokenData, UpdateTeamApiTokenData,
+    UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData,
 };
 use lettermint::{Error, SendOptions};
 use serde_json::{Value, json};
@@ -1390,6 +1390,82 @@ async fn team_api_tokens_create_and_delete() {
 }
 
 #[tokio::test]
+async fn team_api_tokens_update_sends_only_the_set_fields() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let mut renamed = team_api_token("t1");
+    renamed["name"] = json!("Deploy (production)");
+    renamed["abilities"] = json!(["read:domains"]);
+    transport.always(Reply::json(200, renamed));
+
+    let updated = client
+        .team()
+        .api_tokens()
+        .update(
+            "t/1",
+            &UpdateTeamApiTokenData {
+                name: Some("Deploy (production)".into()),
+                abilities: Some(vec!["read:domains".into()]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.id, "t1");
+    assert_eq!(updated.name, "Deploy (production)");
+    assert_eq!(updated.abilities, ["read:domains"]);
+    assert_eq!(updated.allowed_ips, ["203.0.113.0/24"]);
+    assert_eq!(updated.created_via, Some(ApiTokenSource::Api));
+    assert_eq!(updated.expires_at.as_deref(), Some("2026-12-31T23:59:59Z"));
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::PUT);
+    assert_eq!(target(&request), "/team/api-tokens/t%2F1");
+    assert_team_auth(&request);
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(
+        body_json(&request),
+        json!({"name": "Deploy (production)", "abilities": ["read:domains"]})
+    );
+
+    // Unset fields are left out, so they stay unchanged.
+    client
+        .team()
+        .api_tokens()
+        .update(
+            "t1",
+            &UpdateTeamApiTokenData {
+                name: Some("CI".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({"name": "CI"}));
+
+    client
+        .team()
+        .api_tokens()
+        .update(
+            "t1",
+            &UpdateTeamApiTokenData {
+                abilities: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({"abilities": []}));
+
+    // An empty body changes nothing.
+    client
+        .team()
+        .api_tokens()
+        .update("t1", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({}));
+}
+
+#[tokio::test]
 async fn team_api_token_errors_map_to_the_error_variants() {
     let transport = MockTransport::new();
     let client = team_client(&transport);
@@ -1420,6 +1496,53 @@ async fn team_api_token_errors_map_to_the_error_variants() {
     let error = client.team().api_tokens().delete("t1").await.unwrap_err();
     assert!(matches!(error, Error::Permission(_)), "{error:?}");
     assert_eq!(error.status(), Some(403));
+
+    transport.reply(Reply::json(
+        403,
+        json!({"error": {"code": "ABILITY_NOT_HELD", "message": "The token does not have the abilities it grants."}}),
+    ));
+    let error = client
+        .team()
+        .api_tokens()
+        .update(
+            "t1",
+            &UpdateTeamApiTokenData {
+                abilities: Some(vec!["write:team".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Permission(_)), "{error:?}");
+    assert_eq!(error.code(), Some("ABILITY_NOT_HELD"));
+
+    transport.reply(Reply::json(
+        422,
+        json!({"message": "The name field must be a string.", "errors": {"name": ["The name field must be a string."]}}),
+    ));
+    let error = client
+        .team()
+        .api_tokens()
+        .update("t1", &Default::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(
+        error.api_error().unwrap().errors().unwrap()["name"],
+        ["The name field must be a string."]
+    );
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client
+        .team()
+        .api_tokens()
+        .update("missing", &Default::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 }
 
 #[tokio::test]
@@ -1428,6 +1551,14 @@ async fn team_api_tokens_check_their_path_parameters_and_token() {
     let client = team_client(&transport);
     for id in ["", ".", ".."] {
         let error = client.team().api_tokens().delete(id).await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+        assert!(error.to_string().contains("`token_id`"), "{error}");
+        let error = client
+            .team()
+            .api_tokens()
+            .update(id, &Default::default())
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
         assert!(error.to_string().contains("`token_id`"), "{error}");
     }
