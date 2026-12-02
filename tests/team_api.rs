@@ -6,13 +6,16 @@ use lettermint::types::{
     ApiTokenSource, BuiltInTeamRole, CreateTeamInviteData, CreateTeamInviteDataProjectAccess,
     CreateTeamRoleData, DeleteTeamRoleQuery, DkimMode, DkimTransitionPhase, DkimTransitionType,
     DnsRecordPurpose, DnsVerificationScope, DuplicateTeamRoleData, GetDomainQueryIncludeItem,
-    GetStatsQuery, ListDomainsQuery, ListDomainsQuerySortItem, ListProjectApiTokensQuery,
-    ListProjectApiTokensQuerySortItem, ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem,
-    ListTeamInvitesQuery, ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageStatus,
+    GetStatsQuery, InboundMalwareKind, InboundUnmatchedAction, ListDomainsQuery,
+    ListDomainsQuerySortItem, ListProjectApiTokensQuery, ListProjectApiTokensQuerySortItem,
+    ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem, ListTeamInvitesQuery,
+    ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageEventType, MessageStatus,
     ProjectAccessScope, ProjectTrackingDomainVerificationResponse, RbacPermission,
-    RescheduleMessageRequest, ResendMessageRequest, StoreDomainData, StoreProjectApiTokenData,
-    StoreTeamApiTokenData, UpdateProjectTrackingDomainData, UpdateTeamApiTokenData,
-    UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData,
+    RescheduleMessageRequest, ResendMessageRequest, RouteType, StoreDomainData,
+    StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData,
+    UpdateProjectTrackingDomainData, UpdateRouteData, UpdateRouteInboundSettingsData,
+    UpdateTeamApiTokenData, UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess,
+    UpdateTeamRoleData,
 };
 use lettermint::{Error, SendOptions};
 use serde_json::{Value, json};
@@ -1984,4 +1987,214 @@ async fn tracking_domain_checks_its_path_parameters_and_token() {
     assert!(matches!(error, Error::Config(_)), "{error:?}");
     assert!(error.to_string().contains("team_token"), "{error}");
     assert_eq!(transport.count(), 0);
+}
+
+fn route(extra: Value) -> Value {
+    let mut value = json!({"id": "r1", "project_id": "p1", "slug": "in", "name": "In", "route_type": "inbound", "is_default": false, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z"});
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    value
+}
+
+#[tokio::test]
+async fn routes_send_the_malware_quarantine_and_unmatched_action() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    transport.always(Reply::json(
+        200,
+        json!({"data": route(json!({"inbound_quarantine_malware": false, "inbound_unmatched_action": "reject"})), "message": "Route saved."}),
+    ));
+
+    let created = client
+        .routes()
+        .create(
+            "p1",
+            &StoreRouteData {
+                inbound_quarantine_malware: Some(Some(false)),
+                inbound_unmatched_action: Some(Some(InboundUnmatchedAction::Reject)),
+                ..StoreRouteData::new("Support", RouteType::Inbound)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.data.inbound_quarantine_malware, Some(false));
+    assert_eq!(
+        created.data.inbound_unmatched_action,
+        Some(InboundUnmatchedAction::Reject)
+    );
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/projects/p1/routes");
+    assert_team_auth(&request);
+    assert_eq!(
+        body_json(&request),
+        json!({"name": "Support", "route_type": "inbound", "inbound_quarantine_malware": false, "inbound_unmatched_action": "reject"})
+    );
+
+    // Without the new fields, the keys are left out.
+    client
+        .routes()
+        .create("p1", &StoreRouteData::new("Support", RouteType::Inbound))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"name": "Support", "route_type": "inbound"})
+    );
+
+    client
+        .routes()
+        .update(
+            "r1",
+            &UpdateRouteData {
+                inbound_quarantine_malware: Some(Some(true)),
+                inbound_unmatched_action: Some(Some(InboundUnmatchedAction::Quarantine)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::PUT);
+    assert_eq!(target(&request), "/routes/r1");
+    assert_eq!(
+        body_json(&request),
+        json!({"inbound_quarantine_malware": true, "inbound_unmatched_action": "quarantine"})
+    );
+
+    // The same settings in the inbound settings object, and null to reset them.
+    client
+        .routes()
+        .update(
+            "r1",
+            &UpdateRouteData {
+                inbound_settings: Some(Some(UpdateRouteInboundSettingsData {
+                    inbound_quarantine_malware: Some(Some(false)),
+                    inbound_unmatched_action: Some(Some(InboundUnmatchedAction::SpamFilter)),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"inbound_settings": {"inbound_quarantine_malware": false, "inbound_unmatched_action": "spam_filter"}})
+    );
+    client
+        .routes()
+        .update(
+            "r1",
+            &UpdateRouteData {
+                inbound_unmatched_action: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"inbound_unmatched_action": null})
+    );
+
+    // A route from an API version without the fields decodes them as None.
+    transport.always(Reply::json(200, route(json!({}))));
+    let route = client
+        .routes()
+        .retrieve("r1", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(route.inbound_quarantine_malware, None);
+    assert_eq!(route.inbound_unmatched_action, None);
+}
+
+fn inbound_message(extra: Value) -> Value {
+    let mut value = json!({"id": "m1", "type": "inbound", "status": "quarantined", "delivery_mode": "live", "sandbox_result": null, "status_changed_at": null, "scheduled_at": null, "tag": null, "tags": [], "from_email": "sender@example.com", "from_name": null, "reply_to": null, "subject": "Invoice", "to": [{"email": "support@acme.com", "name": null, "sandbox_result": null}], "cc": null, "bcc": null, "attachments": null, "metadata": null, "route_id": "r1", "created_at": "2026-12-01T10:00:00Z"});
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    value
+}
+
+#[tokio::test]
+async fn messages_expose_detected_malware() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(
+        200,
+        inbound_message(
+            json!({"malware": {"signatures": ["Win.Trojan.Agent-123", "Eicar-Signature"], "detections": [{"signature": "Win.Trojan.Agent-123", "kind": "trojan", "platform": "win", "family": "Agent"}, {"signature": "Eicar-Signature", "kind": "other", "platform": null, "family": null}]}}),
+        ),
+    ));
+    let message = client.messages().retrieve("m1").await.unwrap();
+    assert_eq!(message.status, MessageStatus::Quarantined);
+    let malware = message.malware.unwrap();
+    assert_eq!(
+        malware.signatures,
+        ["Win.Trojan.Agent-123", "Eicar-Signature"]
+    );
+    assert_eq!(malware.detections[0].kind, InboundMalwareKind::Trojan);
+    assert_eq!(malware.detections[0].platform.as_deref(), Some("win"));
+    assert_eq!(malware.detections[0].family.as_deref(), Some("Agent"));
+    assert_eq!(malware.detections[1].kind, InboundMalwareKind::OtherKind);
+    assert_eq!(malware.detections[1].kind.as_str(), "other");
+    assert_eq!(malware.detections[1].platform, None);
+    assert_eq!(malware.detections[1].family, None);
+
+    // A message without malware has no key.
+    transport.reply(Reply::json(200, inbound_message(json!({}))));
+    let message = client.messages().retrieve("m1").await.unwrap();
+    assert_eq!(message.malware, None);
+
+    transport.reply(Reply::json(
+        200,
+        json!({"data": [{"message_id": "m1", "event": "inbound_malware_detected", "tag": null, "tags": [], "metadata": {"signatures": ["Win.Trojan.Agent-123"]}, "timestamp": "2026-12-01T10:00:01Z"}], "path": null, "per_page": 30, "next_cursor": null, "next_page_url": null, "prev_cursor": null, "prev_page_url": null}),
+    ));
+    let events = client
+        .messages()
+        .events("m1", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        events.data[0].event,
+        MessageEventType::InboundMalwareDetected
+    );
+}
+
+#[tokio::test]
+async fn stats_expose_the_complaint_rate() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let stats = |complaint_rate: Option<Value>| {
+        let mut totals = json!({"sent": 1000, "delivered": 990, "hard_bounced": 10, "spam_complaints": 2, "opened": null, "clicked": null, "inbound": {"received": 0}, "transactional": null, "broadcast": null, "effective_opened": null, "machine_opened": null, "machine_clicked": null});
+        if let Some(rate) = complaint_rate {
+            totals["complaint_rate"] = rate;
+        }
+        Reply::json(
+            200,
+            json!({"from": "2026-11-01", "to": "2026-11-30", "totals": totals, "daily": []}),
+        )
+    };
+    let query = GetStatsQuery {
+        from: "2026-11-01".into(),
+        to: "2026-11-30".into(),
+        ..Default::default()
+    };
+
+    transport.reply(stats(Some(json!(0.002))));
+    let data = client.stats().retrieve(&query).await.unwrap();
+    assert_eq!(data.totals.complaint_rate, Some(Some(0.002)));
+
+    transport.reply(stats(Some(Value::Null)));
+    let data = client.stats().retrieve(&query).await.unwrap();
+    assert_eq!(data.totals.complaint_rate, Some(None));
+
+    transport.reply(stats(None));
+    let data = client.stats().retrieve(&query).await.unwrap();
+    assert_eq!(data.totals.complaint_rate, None);
 }
