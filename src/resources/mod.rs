@@ -13,7 +13,7 @@ mod webhooks;
 pub use domains::Domains;
 pub use messages::Messages;
 pub use projects::{ProjectApiTokens, Projects, ReportForwarding, TrackingDomain};
-pub use routes::Routes;
+pub use routes::{RouteInboundRules, Routes};
 pub use team::{Stats, Suppressions, Team, TeamApiTokens, TeamInvites, TeamMembers};
 pub use webhooks::{WebhookDeliveries, Webhooks};
 
