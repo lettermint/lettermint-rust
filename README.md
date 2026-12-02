@@ -330,6 +330,7 @@ let html = lettermint.messages().html("message-id").await?;
 | `projects().api_tokens()` | `list(project_id, ..)`, `iterate(project_id, ..)`, `create(project_id, ..)`, `delete(project_id, token_id)` |
 | `projects().tracking_domain()` | `retrieve(project_id)`, `update(project_id, ..)`, `delete(project_id)`, `verify(project_id)` |
 | `routes()` | `list(project_id, ..)`, `iterate(project_id, ..)`, `create(project_id, ..)`, `retrieve`, `update`, `delete`, `verify_inbound_domain` |
+| `routes().inbound_rules()` | `list(route_id)`, `create(route_id, ..)`, `update(route_id, rule_id, ..)`, `delete(route_id, rule_id)` |
 | `stats()` | `retrieve` |
 | `suppressions()` | `list`, `iterate`, `create`, `delete` |
 | `team()` | `retrieve`, `update`, `usage`, `roles`, `retrieve_role`, `create_role`, `update_role`, `delete_role`, `duplicate_role` |
@@ -523,6 +524,37 @@ let stats = lettermint
     .retrieve(&GetStatsQuery { from: "2026-11-01".into(), to: "2026-11-30".into(), ..Default::default() })
     .await?;
 println!("{:?}", stats.totals.complaint_rate); // Some(Some(0.002)) is 0.2%; Some(None) when nothing was delivered to providers that report complaints
+# Ok(())
+# }
+```
+
+`routes().inbound_rules()` manages the inbound rules of an inbound route. A rule allows, quarantines or rejects the email of a list of senders, each an email address or a domain that also covers its subdomains. Rules are checked in order, and the first rule that matches the From address of a message decides it. `Allow` skips the spam threshold, but only for senders that pass DMARC, or aligned DKIM or SPF; other senders fall through to the next rule. `Quarantine` holds the message. `Reject` refuses it during SMTP with a 550 reply; it is not stored or billed. Messages that no rule matches follow the route's `inbound_unmatched_action`. A route has up to 50 rules, so `list` is not paginated. `update` sends only the fields that are `Some`, and its `senders` replace the rule's senders. A sender can be in only one rule with the same action; a duplicate is an `Error::Validation`:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::{CreateInboundRuleRequest, InboundRuleAction, UpdateInboundRuleRequest};
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let rules = lettermint.routes().inbound_rules();
+let created = rules
+    .create(
+        "route-id",
+        &CreateInboundRuleRequest {
+            position: Some(1), // checked first; leave it out to add the rule below the others
+            ..CreateInboundRuleRequest::new(InboundRuleAction::Allow, vec!["partner.example".into(), "ceo@client.example".into()])
+        },
+    )
+    .await?;
+
+rules
+    .update("route-id", &created.data.id, &UpdateInboundRuleRequest { action: Some(InboundRuleAction::Quarantine), ..Default::default() })
+    .await?;
+
+for rule in rules.list("route-id").await?.data {
+    println!("{} {} {:?}", rule.position, rule.action, rule.last_matched_at);
+}
+
+rules.delete("route-id", &created.data.id).await?;
 # Ok(())
 # }
 ```

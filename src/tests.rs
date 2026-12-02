@@ -163,6 +163,16 @@ async fn every_operation_is_reachable() {
     let _ = routes.update("r", &Default::default()).await;
     let _ = routes.delete("r").await;
     let _ = routes.verify_inbound_domain("r").await;
+    let rules = routes.inbound_rules();
+    let _ = rules.list("r").await;
+    let _ = rules
+        .create(
+            "r",
+            &CreateInboundRuleRequest::new(InboundRuleAction::Allow, vec!["example.com".into()]),
+        )
+        .await;
+    let _ = rules.update("r", "x", &Default::default()).await;
+    let _ = rules.delete("r", "x").await;
 
     let _ = client.stats().retrieve(&Default::default()).await;
 
@@ -238,15 +248,6 @@ async fn every_operation_is_reachable() {
     let _ = deliveries.retrieve("w", "x").await;
     let _ = deliveries.retry("w", "x").await;
 
-    // Added by the next PR in this stack (the inbound rules of a route). Remove each entry when
-    // its method lands; an entry that is reached fails the test.
-    const PENDING: &[&str] = &[
-        "GET /routes/{routeId}/inbound-rules",
-        "POST /routes/{routeId}/inbound-rules",
-        "PATCH /routes/{routeId}/inbound-rules/{ruleId}",
-        "DELETE /routes/{routeId}/inbound-rules/{ruleId}",
-    ];
-
     let reached: BTreeSet<String> = recorder
         .0
         .lock()
@@ -259,17 +260,9 @@ async fn every_operation_is_reachable() {
         .map(|operation| operation.key.to_owned())
         .collect();
     assert_eq!(table.len(), 90);
-    let pending: BTreeSet<String> = PENDING.iter().map(|key| (*key).to_owned()).collect();
-    assert!(pending.is_subset(&table), "unknown pending: {pending:?}");
-    let reached_pending: Vec<_> = pending.intersection(&reached).collect();
-    assert!(
-        reached_pending.is_empty(),
-        "reachable, remove from PENDING: {reached_pending:?}"
-    );
-    let expected: BTreeSet<String> = table.difference(&pending).cloned().collect();
-    let missing: Vec<_> = expected.difference(&reached).collect();
+    let missing: Vec<_> = table.difference(&reached).collect();
     assert!(missing.is_empty(), "not reachable: {missing:?}");
-    assert_eq!(reached, expected);
+    assert_eq!(reached, table);
 }
 
 #[test]

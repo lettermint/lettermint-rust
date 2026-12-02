@@ -250,6 +250,7 @@ fn debug_output_never_shows_tokens() {
         format!("{:?}", client.projects().report_forwarding()),
         format!("{:?}", client.projects().api_tokens()),
         format!("{:?}", client.projects().tracking_domain()),
+        format!("{:?}", client.routes().inbound_rules()),
         format!("{:?}", client.team().members()),
         format!("{:?}", client.team().api_tokens()),
         format!("{:?}", client.webhooks().deliveries()),

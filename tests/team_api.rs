@@ -3,16 +3,17 @@ mod common;
 use common::*;
 use futures_core::Stream;
 use lettermint::types::{
-    ApiTokenSource, BuiltInTeamRole, CreateTeamInviteData, CreateTeamInviteDataProjectAccess,
-    CreateTeamRoleData, DeleteTeamRoleQuery, DkimMode, DkimTransitionPhase, DkimTransitionType,
-    DnsRecordPurpose, DnsVerificationScope, DuplicateTeamRoleData, GetDomainQueryIncludeItem,
-    GetStatsQuery, InboundMalwareKind, InboundUnmatchedAction, ListDomainsQuery,
+    ApiTokenSource, BuiltInTeamRole, CreateInboundRuleRequest, CreateTeamInviteData,
+    CreateTeamInviteDataProjectAccess, CreateTeamRoleData, DeleteTeamRoleQuery, DkimMode,
+    DkimTransitionPhase, DkimTransitionType, DnsRecordPurpose, DnsVerificationScope,
+    DuplicateTeamRoleData, GetDomainQueryIncludeItem, GetStatsQuery, InboundMalwareKind,
+    InboundRuleAction, InboundSenderType, InboundUnmatchedAction, ListDomainsQuery,
     ListDomainsQuerySortItem, ListProjectApiTokensQuery, ListProjectApiTokensQuerySortItem,
     ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem, ListTeamInvitesQuery,
     ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageEventType, MessageStatus,
     ProjectAccessScope, ProjectTrackingDomainVerificationResponse, RbacPermission,
     RescheduleMessageRequest, ResendMessageRequest, RouteType, StoreDomainData,
-    StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData,
+    StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData, UpdateInboundRuleRequest,
     UpdateProjectTrackingDomainData, UpdateRouteData, UpdateRouteInboundSettingsData,
     UpdateTeamApiTokenData, UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess,
     UpdateTeamRoleData,
@@ -2197,4 +2198,292 @@ async fn stats_expose_the_complaint_rate() {
     transport.reply(stats(None));
     let data = client.stats().retrieve(&query).await.unwrap();
     assert_eq!(data.totals.complaint_rate, None);
+}
+
+fn inbound_rule(id: &str, position: i64, action: &str) -> Value {
+    json!({"id": id, "position": position, "action": action, "senders": [{"type": "domain", "value": "partner.example"}, {"type": "email", "value": "ceo@client.example"}], "last_matched_at": null, "created_at": "2026-12-01T10:00:00Z"})
+}
+
+#[tokio::test]
+async fn inbound_rules_list() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let mut matched = inbound_rule("ir2", 2, "reject");
+    matched["last_matched_at"] = json!("2026-12-02T08:00:00Z");
+    transport.reply(Reply::json(
+        200,
+        json!({"data": [inbound_rule("ir1", 1, "allow"), matched]}),
+    ));
+
+    let rules = client.routes().inbound_rules().list("r/1").await.unwrap();
+    assert_eq!(rules.data.len(), 2);
+    let first = &rules.data[0];
+    assert_eq!(first.id, "ir1");
+    assert_eq!(first.position, 1);
+    assert_eq!(first.action, InboundRuleAction::Allow);
+    assert_eq!(first.senders[0].r#type, InboundSenderType::Domain);
+    assert_eq!(first.senders[0].value, "partner.example");
+    assert_eq!(first.senders[1].r#type, InboundSenderType::Email);
+    assert_eq!(first.senders[1].value, "ceo@client.example");
+    assert_eq!(first.last_matched_at, None);
+    assert_eq!(rules.data[1].action, InboundRuleAction::Reject);
+    assert_eq!(
+        rules.data[1].last_matched_at.as_deref(),
+        Some("2026-12-02T08:00:00Z")
+    );
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::GET);
+    assert_eq!(target(&request), "/routes/r%2F1/inbound-rules");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+}
+
+#[tokio::test]
+async fn inbound_rules_create_update_and_delete() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(
+        201,
+        json!({"data": inbound_rule("ir1", 3, "quarantine"), "message": "Inbound rule created."}),
+    ));
+    let created = client
+        .routes()
+        .inbound_rules()
+        .create(
+            "r1",
+            &CreateInboundRuleRequest::new(
+                InboundRuleAction::Quarantine,
+                vec!["partner.example".into(), "ceo@client.example".into()],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.message, "Inbound rule created.");
+    assert_eq!(created.data.id, "ir1");
+    assert_eq!(created.data.position, 3);
+    assert_eq!(created.data.action, InboundRuleAction::Quarantine);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/routes/r1/inbound-rules");
+    assert_team_auth(&request);
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    // Without a position the key is left out.
+    assert_eq!(
+        body_json(&request),
+        json!({"action": "quarantine", "senders": ["partner.example", "ceo@client.example"]})
+    );
+
+    transport.reply(Reply::json(
+        201,
+        json!({"data": inbound_rule("ir2", 1, "allow"), "message": "Inbound rule created."}),
+    ));
+    client
+        .routes()
+        .inbound_rules()
+        .create(
+            "r1",
+            &CreateInboundRuleRequest {
+                position: Some(1),
+                ..CreateInboundRuleRequest::new(
+                    InboundRuleAction::Allow,
+                    vec!["partner.example".into()],
+                )
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"action": "allow", "senders": ["partner.example"], "position": 1})
+    );
+
+    transport.always(Reply::json(
+        200,
+        json!({"data": inbound_rule("ir1", 2, "reject"), "message": "Inbound rule updated."}),
+    ));
+    let updated = client
+        .routes()
+        .inbound_rules()
+        .update(
+            "r1",
+            "ir/1",
+            &UpdateInboundRuleRequest {
+                action: Some(InboundRuleAction::Reject),
+                senders: Some(vec!["spam.example".into()]),
+                position: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.message, "Inbound rule updated.");
+    assert_eq!(updated.data.action, InboundRuleAction::Reject);
+    assert_eq!(updated.data.position, 2);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::PATCH);
+    assert_eq!(target(&request), "/routes/r1/inbound-rules/ir%2F1");
+    assert_team_auth(&request);
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(
+        body_json(&request),
+        json!({"action": "reject", "senders": ["spam.example"], "position": 2})
+    );
+
+    // Only the set fields are sent.
+    client
+        .routes()
+        .inbound_rules()
+        .update(
+            "r1",
+            "ir1",
+            &UpdateInboundRuleRequest {
+                position: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({"position": 1}));
+    client
+        .routes()
+        .inbound_rules()
+        .update("r1", "ir1", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({}));
+
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    transport.reply(Reply::json(
+        200,
+        json!({"message": "Inbound rule deleted."}),
+    ));
+    let deleted = client
+        .routes()
+        .inbound_rules()
+        .delete("r1", "ir1")
+        .await
+        .unwrap();
+    assert_eq!(deleted.message, "Inbound rule deleted.");
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::DELETE);
+    assert_eq!(target(&request), "/routes/r1/inbound-rules/ir1");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+}
+
+#[tokio::test]
+async fn inbound_rule_errors_map_to_the_error_variants() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    transport.reply(Reply::json(
+        422,
+        json!({"message": "partner.example is already in another allow rule.", "errors": {"senders.0": ["partner.example is already in another allow rule."]}}),
+    ));
+    let error = client
+        .routes()
+        .inbound_rules()
+        .create(
+            "r1",
+            &CreateInboundRuleRequest::new(
+                InboundRuleAction::Allow,
+                vec!["partner.example".into()],
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(
+        error.api_error().unwrap().errors().unwrap()["senders.0"],
+        ["partner.example is already in another allow rule."]
+    );
+
+    transport.reply(Reply::json(
+        422,
+        json!({"message": "The position field must be at least 1.", "errors": {"position": ["The position field must be at least 1."]}}),
+    ));
+    let error = client
+        .routes()
+        .inbound_rules()
+        .update(
+            "r1",
+            "ir1",
+            &UpdateInboundRuleRequest {
+                position: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client
+        .routes()
+        .inbound_rules()
+        .delete("r1", "missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+    assert_eq!(error.code(), Some("RESOURCE_NOT_FOUND"));
+
+    transport.reply(Reply::json(
+        403,
+        json!({"message": "This action is unauthorized."}),
+    ));
+    let error = client
+        .routes()
+        .inbound_rules()
+        .list("r1")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Permission(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn inbound_rules_check_their_path_parameters_and_token() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let body = CreateInboundRuleRequest::new(InboundRuleAction::Reject, vec!["x.example".into()]);
+    for id in ["", ".", ".."] {
+        let rules = client.routes().inbound_rules();
+        for error in [
+            rules.list(id).await.map(|_| ()).unwrap_err(),
+            rules.create(id, &body).await.map(|_| ()).unwrap_err(),
+            rules
+                .update(id, "ir1", &Default::default())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            rules.delete(id, "ir1").await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+            assert!(error.to_string().contains("`route_id`"), "{error}");
+        }
+        for error in [
+            rules
+                .update("r1", id, &Default::default())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            rules.delete("r1", id).await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+            assert!(error.to_string().contains("`rule_id`"), "{error}");
+        }
+    }
+
+    let error = sending_client(&transport)
+        .routes()
+        .inbound_rules()
+        .create("r1", &body)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("team_token"), "{error}");
+    assert_eq!(transport.count(), 0);
 }
