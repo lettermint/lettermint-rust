@@ -4,7 +4,8 @@ use common::*;
 use futures_core::Stream;
 use lettermint::types::{
     ApiTokenSource, BuiltInTeamRole, CreateTeamInviteData, CreateTeamInviteDataProjectAccess,
-    CreateTeamRoleData, DeleteTeamRoleQuery, DuplicateTeamRoleData, GetDomainQueryIncludeItem,
+    CreateTeamRoleData, DeleteTeamRoleQuery, DkimMode, DkimTransitionPhase, DkimTransitionType,
+    DnsRecordPurpose, DnsVerificationScope, DuplicateTeamRoleData, GetDomainQueryIncludeItem,
     GetStatsQuery, ListDomainsQuery, ListDomainsQuerySortItem, ListProjectApiTokensQuery,
     ListProjectApiTokensQuerySortItem, ListTeamApiTokensQuery, ListTeamApiTokensQuerySortItem,
     ListTeamInvitesQuery, ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageStatus,
@@ -81,6 +82,195 @@ async fn path_parameters_are_encoded_and_checked() {
         assert!(error.to_string().contains("`domain_id`"), "{error}");
     }
     assert_eq!(transport.count(), before);
+}
+
+fn dkim_record(id: &str, purpose: &str, scope: &str) -> Value {
+    json!({"id": id, "type": "CNAME", "hostname": format!("{id}._domainkey"), "fqdn": format!("{id}._domainkey.acme.com"), "content": format!("{id}.dkim.lettermint.test"), "status": "pending", "purpose": purpose, "verification_scope": scope, "required_for_verification": false, "verified_at": null, "last_checked_at": null})
+}
+
+fn dkim_domain(dkim_mode: &str, transition: Value) -> Value {
+    let mut domain = domain("d1");
+    domain["dkim_mode"] = json!(dkim_mode);
+    domain["dkim_transition"] = transition;
+    domain
+}
+
+#[tokio::test]
+async fn dkim_upgrade_start_activate_and_cancel() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    let mut started = dkim_domain(
+        "legacy_txt",
+        json!({"type": "legacy_upgrade", "state": "awaiting_dns", "completes_after": null}),
+    );
+    started["dns_records"] = json!([
+        dkim_record("lm1", "dkim_primary", "migration"),
+        dkim_record("lm2", "dkim_secondary", "migration"),
+    ]);
+    transport.reply(Reply::json(
+        202,
+        json!({"data": started, "message": "DKIM upgrade started."}),
+    ));
+    let response = client.domains().start_dkim_upgrade("d/1").await.unwrap();
+    assert_eq!(response.message, "DKIM upgrade started.");
+    assert_eq!(response.data.dkim_mode, DkimMode::LegacyTxt);
+    let transition = response.data.dkim_transition.flatten().unwrap();
+    assert_eq!(transition.r#type, DkimTransitionType::LegacyUpgrade);
+    assert_eq!(transition.state, DkimTransitionPhase::AwaitingDns);
+    assert_eq!(transition.completes_after, None);
+    let records = response.data.dns_records.unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].purpose, DnsRecordPurpose::DkimPrimary);
+    assert_eq!(
+        records[0].verification_scope,
+        DnsVerificationScope::Migration
+    );
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/domains/d%2F1/dkim/upgrade");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+    assert_eq!(header(&request, "content-type"), None);
+
+    // A domain that already uses managed DKIM answers 200 without a transition.
+    transport.reply(Reply::json(
+        200,
+        json!({"data": dkim_domain("managed_cname", Value::Null), "message": "The domain already uses managed DKIM."}),
+    ));
+    let response = client.domains().start_dkim_upgrade("d1").await.unwrap();
+    assert_eq!(response.data.dkim_mode, DkimMode::ManagedCname);
+    assert_eq!(response.data.dkim_transition, Some(None));
+
+    transport.reply(Reply::json(
+        200,
+        json!({"data": dkim_domain("legacy_txt", json!({"type": "legacy_upgrade", "state": "grace_period", "completes_after": "2026-12-09T10:00:00Z"})), "message": "DKIM upgrade activated."}),
+    ));
+    let response = client.domains().activate_dkim_upgrade("d1").await.unwrap();
+    let transition = response.data.dkim_transition.flatten().unwrap();
+    assert_eq!(transition.state, DkimTransitionPhase::GracePeriod);
+    assert_eq!(
+        transition.completes_after.as_deref(),
+        Some("2026-12-09T10:00:00Z")
+    );
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/domains/d1/dkim/upgrade/activate");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+
+    // A domain without the field (an older response) decodes as None.
+    let mut cancelled = domain("d1");
+    cancelled["dkim_mode"] = json!("legacy_txt");
+    transport.reply(Reply::json(
+        200,
+        json!({"data": cancelled, "message": "DKIM upgrade cancelled."}),
+    ));
+    let response = client.domains().cancel_dkim_upgrade("d1").await.unwrap();
+    assert_eq!(response.message, "DKIM upgrade cancelled.");
+    assert_eq!(response.data.dkim_transition, None);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::DELETE);
+    assert_eq!(target(&request), "/domains/d1/dkim/upgrade");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+}
+
+#[tokio::test]
+async fn dkim_key_rotation() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    transport.reply(Reply::json(
+        202,
+        json!({"data": dkim_domain("managed_cname", json!({"type": "rotation", "state": "preparing", "completes_after": null})), "message": "DKIM key rotation started."}),
+    ));
+    let response = client.domains().rotate_dkim_key("d1").await.unwrap();
+    assert_eq!(response.message, "DKIM key rotation started.");
+    let transition = response.data.dkim_transition.flatten().unwrap();
+    assert_eq!(transition.r#type, DkimTransitionType::Rotation);
+    assert_eq!(transition.state, DkimTransitionPhase::Preparing);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/domains/d1/dkim/rotate");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+
+    // An unknown state from a newer API version is kept.
+    transport.reply(Reply::json(
+        202,
+        json!({"data": dkim_domain("managed_cname", json!({"type": "rotation", "state": "publishing", "completes_after": null})), "message": "DKIM key rotation started."}),
+    ));
+    let response = client.domains().rotate_dkim_key("d1").await.unwrap();
+    let transition = response.data.dkim_transition.flatten().unwrap();
+    assert_eq!(transition.state.as_str(), "publishing");
+}
+
+#[tokio::test]
+async fn dkim_errors_expose_the_code() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let cases = [
+        ("DKIM_UPGRADE_UNAVAILABLE", "start"),
+        ("DKIM_UPGRADE_NOT_READY", "activate"),
+        ("NO_DKIM_UPGRADE", "activate"),
+        ("DKIM_UPGRADE_IN_GRACE_PERIOD", "cancel"),
+        ("DKIM_ROTATION_UNAVAILABLE", "rotate"),
+    ];
+    for (code, method) in cases {
+        transport.reply(Reply::json(
+            422,
+            json!({"error": {"code": code, "message": "The domain is not in the right state."}}),
+        ));
+        let domains = client.domains();
+        let error = match method {
+            "start" => domains.start_dkim_upgrade("d1").await,
+            "activate" => domains.activate_dkim_upgrade("d1").await,
+            "cancel" => domains.cancel_dkim_upgrade("d1").await,
+            _ => domains.rotate_dkim_key("d1").await,
+        }
+        .unwrap_err();
+        assert!(matches!(error, Error::Validation(_)), "{code}: {error:?}");
+        assert_eq!(error.code(), Some(code));
+        assert_eq!(error.status(), Some(422));
+    }
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client
+        .domains()
+        .rotate_dkim_key("missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn dkim_methods_check_their_path_parameters_and_token() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    for id in ["", ".", ".."] {
+        let domains = client.domains();
+        for error in [
+            domains.start_dkim_upgrade(id).await.unwrap_err(),
+            domains.activate_dkim_upgrade(id).await.unwrap_err(),
+            domains.cancel_dkim_upgrade(id).await.unwrap_err(),
+            domains.rotate_dkim_key(id).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+            assert!(error.to_string().contains("`domain_id`"), "{error}");
+        }
+    }
+
+    let error = sending_client(&transport)
+        .domains()
+        .rotate_dkim_key("d1")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("team_token"), "{error}");
+    assert_eq!(transport.count(), 0);
 }
 
 #[tokio::test]

@@ -323,7 +323,7 @@ let html = lettermint.messages().html("message-id").await?;
 
 | Method | Methods of the sub-client |
 | --- | --- |
-| `domains()` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verify_dns_records`, `verify_dns_record`, `update_projects` |
+| `domains()` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verify_dns_records`, `verify_dns_record`, `update_projects`, `start_dkim_upgrade`, `activate_dkim_upgrade`, `cancel_dkim_upgrade`, `rotate_dkim_key` |
 | `messages()` | `list`, `iterate`, `retrieve`, `events`, `iterate_events`, `source`, `html`, `text`, `reschedule`, `cancel`, `resend`, `process` |
 | `projects()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `rotate_token` (deprecated by the API) |
 | `projects().report_forwarding()` | `retrieve`, `update`, `delete`, `verify`, `resend_code` |
@@ -338,6 +338,34 @@ let html = lettermint.messages().html("message-id").await?;
 | `webhooks()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `test`, `regenerate_secret` |
 | `webhooks().deliveries()` | `list(webhook_id, ..)`, `iterate(webhook_id, ..)`, `retrieve(webhook_id, delivery_id)`, `retry(webhook_id, delivery_id)` |
 | (the client) | `ping`, `analytics`, `analytics_pages`, `blocked_file_types` |
+
+`domains().start_dkim_upgrade(domain_id)` moves a `legacy_txt` domain to managed DKIM. The response lists two new DKIM CNAME records with `verification_scope` `migration`; the DKIM TXT record keeps signing until the upgrade completes. `dkim_transition` on the domain shows the progress. When its `state` is `ready_to_activate`, `activate_dkim_upgrade` starts a grace period in which both keys are published, and the upgrade completes at `completes_after`. `cancel_dkim_upgrade` cancels an upgrade before its grace period and never cancels a key rotation. `rotate_dkim_key` replaces the key of a domain with managed DKIM early; the CNAME records stay the same, so no DNS change is needed, and Lettermint also rotates keys on a schedule. When the domain is not in the right state, the API answers 422: an `Error::Validation` whose `code()` is `DKIM_UPGRADE_UNAVAILABLE`, `NO_DKIM_UPGRADE`, `DKIM_UPGRADE_NOT_READY`, `DKIM_UPGRADE_IN_GRACE_PERIOD` or `DKIM_ROTATION_UNAVAILABLE`:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::{DkimTransitionPhase, DnsVerificationScope};
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let started = lettermint.domains().start_dkim_upgrade("domain-id").await?;
+for record in started.data.dns_records.unwrap_or_default() {
+    if record.verification_scope == DnsVerificationScope::Migration {
+        println!("{} {} {}", record.r#type, record.hostname, record.content); // add these DKIM CNAME records
+    }
+}
+
+// Later, once both CNAME records are verified:
+let domain = lettermint.domains().retrieve("domain-id", &Default::default()).await?;
+if let Some(Some(transition)) = &domain.dkim_transition {
+    if transition.state == DkimTransitionPhase::ReadyToActivate {
+        lettermint.domains().activate_dkim_upgrade("domain-id").await?;
+    }
+}
+
+// Replace the key of a domain with managed DKIM early.
+lettermint.domains().rotate_dkim_key("domain-id").await?;
+# Ok(())
+# }
+```
 
 `projects().api_tokens().create(project_id, ..)` creates a Project API token. The response holds the token's value once, in `data.token`: use it to send through the API, or as the SMTP password when SMTP is enabled for the project (`smtp` then holds the host, ports and user name, otherwise it is `None`). `short_token: Some(true)` creates a shorter token for devices that limit the password length. The response's `Debug` output includes the value, so do not log it. `list` and `iterate` return the project's tokens without their values:
 

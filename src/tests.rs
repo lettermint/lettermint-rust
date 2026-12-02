@@ -103,6 +103,10 @@ async fn every_operation_is_reachable() {
     let _ = domains.verify_dns_records("d").await;
     let _ = domains.verify_dns_record("d", "r").await;
     let _ = domains.update_projects("d", &Default::default()).await;
+    let _ = domains.start_dkim_upgrade("d").await;
+    let _ = domains.activate_dkim_upgrade("d").await;
+    let _ = domains.cancel_dkim_upgrade("d").await;
+    let _ = domains.rotate_dkim_key("d").await;
 
     let messages = client.messages();
     let _ = messages.list(&Default::default()).await;
@@ -229,13 +233,9 @@ async fn every_operation_is_reachable() {
     let _ = deliveries.retrieve("w", "x").await;
     let _ = deliveries.retry("w", "x").await;
 
-    // Added by the next PRs in this stack (DKIM upgrade and rotation, the project tracking
-    // domain). Remove each entry when its method lands; an entry that is reached fails the test.
+    // Added by the next PR in this stack (the project tracking domain). Remove each entry when
+    // its method lands; an entry that is reached fails the test.
     const PENDING: &[&str] = &[
-        "POST /domains/{domainId}/dkim/upgrade",
-        "DELETE /domains/{domainId}/dkim/upgrade",
-        "POST /domains/{domainId}/dkim/upgrade/activate",
-        "POST /domains/{domainId}/dkim/rotate",
         "GET /projects/{projectId}/tracking-domain",
         "PUT /projects/{projectId}/tracking-domain",
         "DELETE /projects/{projectId}/tracking-domain",
