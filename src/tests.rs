@@ -107,6 +107,7 @@ async fn every_operation_is_reachable() {
     let _ = domains.activate_dkim_upgrade("d").await;
     let _ = domains.cancel_dkim_upgrade("d").await;
     let _ = domains.rotate_dkim_key("d").await;
+    let _ = domains.reactivate("d").await;
 
     let messages = client.messages();
     let _ = messages.list(&Default::default()).await;
@@ -259,7 +260,7 @@ async fn every_operation_is_reachable() {
         .iter()
         .map(|operation| operation.key.to_owned())
         .collect();
-    assert_eq!(table.len(), 90);
+    assert_eq!(table.len(), 91);
     let missing: Vec<_> = table.difference(&reached).collect();
     assert!(missing.is_empty(), "not reachable: {missing:?}");
     assert_eq!(reached, table);
