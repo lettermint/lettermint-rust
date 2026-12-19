@@ -4,7 +4,7 @@ use crate::generated::operations as ops;
 use crate::generated::types::{
     ListWebhookDeliveriesQuery, ListWebhookDeliveriesResponse, ListWebhooksQuery,
     ListWebhooksResponse, MessageResponse, RetryWebhookDeliveryResponse, StoreWebhookData,
-    TestWebhookResponse, UpdateWebhookData, WebhookData, WebhookDeliveryData,
+    TestWebhookData, TestWebhookResponse, UpdateWebhookData, WebhookData, WebhookDeliveryData,
     WebhookDeliveryListData, WebhookListData, WebhookMutationResponse, WebhookSecretResponse,
 };
 use crate::pagination::Paginator;
@@ -106,7 +106,8 @@ impl Webhooks {
             .await
     }
 
-    /// Sends a `webhook.test` delivery.
+    /// Sends a `webhook.test` delivery, without a request body. To send a sample of one of the
+    /// webhook's events instead, use [`test_with`](Self::test_with).
     pub async fn test(&self, webhook_id: &str) -> Result<TestWebhookResponse> {
         self.client
             .call::<ops::TestWebhook>(
@@ -114,6 +115,46 @@ impl Webhooks {
                 &[webhook_id],
                 &(),
                 None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Sends a test delivery as `body` describes. `event` sends a sample of one of the webhook's
+    /// events (or `webhook.test`, the default), and `email` chooses the address in it: the
+    /// recipient of an outbound message event, the sender of an inbound event, or the suppressed
+    /// address of a suppression event. A sample has the shape of the real event, sample values,
+    /// `"test": true` and IDs that do not exist, so do not act on it like on a real event.
+    /// `&Default::default()` sends `{}`, which is a `webhook.test` delivery like [`test`](Self::test).
+    ///
+    /// An event the webhook does not subscribe to, or an invalid address, is an
+    /// [`Error::Validation`](crate::Error::Validation).
+    ///
+    /// ```no_run
+    /// # use lettermint::Lettermint;
+    /// use lettermint::types::{TestWebhookData, WebhookEvent};
+    ///
+    /// # async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+    /// let body = TestWebhookData {
+    ///     event: Some(WebhookEvent::MessageDelivered),
+    ///     email: Some(Some("jane@example.com".into())),
+    ///     ..Default::default()
+    /// };
+    /// lettermint.webhooks().test_with("webhook-id", &body).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn test_with(
+        &self,
+        webhook_id: &str,
+        body: &TestWebhookData,
+    ) -> Result<TestWebhookResponse> {
+        self.client
+            .call::<ops::TestWebhook>(
+                "webhooks.test_with",
+                &[webhook_id],
+                &(),
+                Some(body),
                 CallOptions::default(),
             )
             .await

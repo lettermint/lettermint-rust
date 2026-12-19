@@ -14,7 +14,7 @@ use lettermint::types::{
     ProjectAccessScope, ProjectTrackingDomainVerificationResponse, RbacPermission,
     RescheduleMessageRequest, ResendMessageRequest, RouteType, StoreDomainData,
     StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData, StoreWebhookData,
-    UpdateInboundRuleRequest, UpdateProjectTrackingDomainData, UpdateRouteData,
+    TestWebhookData, UpdateInboundRuleRequest, UpdateProjectTrackingDomainData, UpdateRouteData,
     UpdateRouteInboundSettingsData, UpdateTeamApiTokenData, UpdateTeamInviteData,
     UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData, UpdateWebhookData,
     WebhookDeliveryStatus, WebhookEvent, WebhookScope,
@@ -727,6 +727,139 @@ async fn webhooks_send_and_decode_the_exclusion_scopes() {
     transport.reply(Reply::json(200, webhook("w1", "except_projects")));
     let retrieved = client.webhooks().retrieve("w1").await.unwrap();
     assert_eq!(retrieved.scope, WebhookScope::ExceptProjects);
+}
+
+#[tokio::test]
+async fn webhook_test_sends_no_body() {
+    let transport = MockTransport::new();
+    transport.reply(Reply::json(
+        200,
+        json!({"message": "Test webhook dispatched.", "delivery_id": "x1"}),
+    ));
+    let response = team_client(&transport)
+        .webhooks()
+        .test("w/1")
+        .await
+        .unwrap();
+    assert_eq!(response.delivery_id, "x1");
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/webhooks/w%2F1/test");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+    assert_eq!(header(&request, "content-type"), None);
+}
+
+#[tokio::test]
+async fn webhook_test_with_sends_a_sample_event() {
+    let transport = MockTransport::new();
+    transport.always(Reply::json(
+        200,
+        json!({"message": "Test webhook dispatched.", "delivery_id": "x2"}),
+    ));
+    let client = team_client(&transport);
+    let webhooks = client.webhooks();
+
+    let response = webhooks
+        .test_with(
+            "w1",
+            &TestWebhookData {
+                event: Some(WebhookEvent::MessageDelivered),
+                email: Some(Some("jane@example.com".into())),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.message, "Test webhook dispatched.");
+    assert_eq!(response.delivery_id, "x2");
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/webhooks/w1/test");
+    assert_team_auth(&request);
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(
+        body_json(&request),
+        json!({"event": "message.delivered", "email": "jane@example.com"})
+    );
+
+    // Only the event: the API picks the address.
+    webhooks
+        .test_with(
+            "w1",
+            &TestWebhookData {
+                event: Some(WebhookEvent::MessageInbound),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"event": "message.inbound"})
+    );
+
+    // Some(None) sends null.
+    webhooks
+        .test_with(
+            "w1",
+            &TestWebhookData {
+                email: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_json(&transport.last()), json!({"email": null}));
+
+    // The default sends an empty object: a `webhook.test` delivery.
+    webhooks.test_with("w1", &Default::default()).await.unwrap();
+    assert_eq!(body_json(&transport.last()), json!({}));
+}
+
+#[tokio::test]
+async fn webhook_test_with_errors_and_checks() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let body = TestWebhookData {
+        event: Some(WebhookEvent::MessageHardBounced),
+        ..Default::default()
+    };
+    for id in ["", ".", ".."] {
+        let error = client.webhooks().test_with(id, &body).await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+        assert!(error.to_string().contains("`webhook_id`"), "{error}");
+    }
+    let error = sending_client(&transport)
+        .webhooks()
+        .test_with("w1", &body)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("team_token"), "{error}");
+    assert_eq!(transport.count(), 0);
+
+    transport.reply(Reply::json(
+        422,
+        json!({"message": "The selected event is invalid.", "errors": {"event": ["The selected event is invalid."]}}),
+    ));
+    let error = client.webhooks().test_with("w1", &body).await.unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(error.status(), Some(422));
+    assert_eq!(
+        error.api_error().unwrap().errors().unwrap()["event"],
+        vec!["The selected event is invalid.".to_owned()]
+    );
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client
+        .webhooks()
+        .test_with("missing", &body)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 }
 
 #[tokio::test]
