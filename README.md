@@ -337,7 +337,7 @@ let html = lettermint.messages().html("message-id").await?;
 | `team().members()` | `list`, `iterate`, `retrieve`, `update_assignment`, `remove` |
 | `team().invites()` | `list`, `iterate`, `retrieve`, `create`, `update`, `revoke` |
 | `team().api_tokens()` | `list`, `iterate`, `create`, `update(token_id, ..)`, `delete(token_id)` |
-| `webhooks()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `test`, `regenerate_secret` |
+| `webhooks()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `test`, `test_with`, `regenerate_secret` |
 | `webhooks().deliveries()` | `list(webhook_id, ..)`, `iterate(webhook_id, ..)`, `retrieve(webhook_id, delivery_id)`, `retry(webhook_id, delivery_id)` |
 | (the client) | `ping`, `analytics`, `analytics_pages`, `blocked_file_types` |
 
@@ -516,6 +516,24 @@ let role = lettermint
     .await?;
 let query = DeleteTeamRoleQuery { replacement_role_id: Some("replacement-role-id".into()) };
 lettermint.team().delete_role(&role.id, &query).await?;
+# Ok(())
+# }
+```
+
+`webhooks().test(webhook_id)` sends a `webhook.test` delivery. `test_with(webhook_id, &TestWebhookData)` sends a sample of one of the webhook's events instead: `event` picks the event and `email` the address in it (the recipient of an outbound message event, the sender of an inbound event, or the suppressed address of a suppression event). A sample has the shape of the real event, sample values, `"test": true` and IDs that do not exist:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::{TestWebhookData, WebhookEvent};
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let sample = TestWebhookData {
+    event: Some(WebhookEvent::MessageHardBounced),
+    email: Some(Some("jane@example.com".into())),
+    ..Default::default()
+};
+let queued = lettermint.webhooks().test_with("webhook-id", &sample).await?;
+println!("{}", queued.delivery_id);
 # Ok(())
 # }
 ```
