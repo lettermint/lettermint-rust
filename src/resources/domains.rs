@@ -35,7 +35,9 @@ impl Domains {
             .paginate::<ops::ListDomains>("domains.iterate", &[], query)
     }
 
-    /// Adds a domain.
+    /// Adds a domain. `dkim_selector_prefix` chooses the prefix of the two managed DKIM selectors
+    /// (`acme` gives `acme1` and `acme2`); without it, Lettermint picks a random prefix. It cannot
+    /// be changed after the domain is created.
     pub async fn create(&self, body: &StoreDomainData) -> Result<DomainData> {
         self.client
             .call::<ops::CreateDomain>(
@@ -74,7 +76,9 @@ impl Domains {
             .await
     }
 
-    /// Checks every DNS record of the domain.
+    /// Checks every DNS record of the domain. An inactive domain is an
+    /// [`Error::Conflict`](crate::Error::Conflict) with the code `DOMAIN_INACTIVE`; reactivate it
+    /// first with [`reactivate`](Self::reactivate).
     pub async fn verify_dns_records(
         &self,
         domain_id: &str,
@@ -90,7 +94,8 @@ impl Domains {
             .await
     }
 
-    /// Checks one DNS record of the domain.
+    /// Checks one DNS record of the domain. An inactive domain is an
+    /// [`Error::Conflict`](crate::Error::Conflict) with the code `DOMAIN_INACTIVE`.
     pub async fn verify_dns_record(
         &self,
         domain_id: &str,
@@ -100,6 +105,28 @@ impl Domains {
             .call::<ops::VerifyDomainDnsRecord>(
                 "domains.verify_dns_record",
                 &[domain_id, record_id],
+                &(),
+                None,
+                CallOptions::default(),
+            )
+            .await
+    }
+
+    /// Reactivates an inactive domain. A domain becomes inactive when it is not verified for 30
+    /// days: `deactivated_at` is then set, Lettermint removes its DKIM records, and the domain
+    /// cannot send. For a domain with managed DKIM, reactivation creates two new DKIM CNAME
+    /// records; update them in your DNS, because the old targets no longer exist. A domain with
+    /// a DKIM TXT record keeps its record. The domain then starts verification again, with a new
+    /// 30 days.
+    ///
+    /// Calling this for an active domain returns HTTP 200 and nothing changes. A domain that
+    /// cannot be reactivated is an [`Error::Validation`](crate::Error::Validation) with the code
+    /// `DOMAIN_REACTIVATION_UNAVAILABLE`.
+    pub async fn reactivate(&self, domain_id: &str) -> Result<DomainMutationResponse> {
+        self.client
+            .call::<ops::ReactivateDomain>(
+                "domains.reactivate",
+                &[domain_id],
                 &(),
                 None,
                 CallOptions::default(),
