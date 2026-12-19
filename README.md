@@ -307,7 +307,7 @@ use lettermint::types::{GetStatsQuery, StoreDomainData, StoreProjectData};
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let lettermint = Lettermint::builder().team_token(std::env::var("LETTERMINT_TEAM_TOKEN")?).build()?;
 
-let domain = lettermint.domains().create(&StoreDomainData { domain: "acme.com".into() }).await?;
+let domain = lettermint.domains().create(&StoreDomainData { domain: "acme.com".into(), ..Default::default() }).await?;
 lettermint.domains().verify_dns_records(&domain.id).await?;
 
 let project = lettermint.projects().create(&StoreProjectData { name: "Production".into(), ..Default::default() }).await?;
@@ -323,7 +323,7 @@ let html = lettermint.messages().html("message-id").await?;
 
 | Method | Methods of the sub-client |
 | --- | --- |
-| `domains()` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verify_dns_records`, `verify_dns_record`, `update_projects`, `start_dkim_upgrade`, `activate_dkim_upgrade`, `cancel_dkim_upgrade`, `rotate_dkim_key` |
+| `domains()` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verify_dns_records`, `verify_dns_record`, `update_projects`, `start_dkim_upgrade`, `activate_dkim_upgrade`, `cancel_dkim_upgrade`, `rotate_dkim_key`, `reactivate` |
 | `messages()` | `list`, `iterate`, `retrieve`, `events`, `iterate_events`, `source`, `html`, `text`, `reschedule`, `cancel`, `resend`, `process` |
 | `projects()` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `rotate_token` (deprecated by the API) |
 | `projects().report_forwarding()` | `retrieve`, `update`, `delete`, `verify`, `resend_code` |
@@ -365,6 +365,35 @@ if let Some(Some(transition)) = &domain.dkim_transition {
 
 // Replace the key of a domain with managed DKIM early.
 lettermint.domains().rotate_dkim_key("domain-id").await?;
+# Ok(())
+# }
+```
+
+A domain becomes inactive when it is not verified for 30 days: `deactivated_at` is then set, its DKIM records are removed and it cannot send, and verifying its DNS records is an `Error::Conflict` with the code `DOMAIN_INACTIVE`. `domains().reactivate(domain_id)` starts verification again, with a new 30 days. For a domain with managed DKIM it creates two new DKIM CNAME records: update them in your DNS, because the old targets no longer exist. A domain with a DKIM TXT record keeps its record. For an active domain nothing changes. A domain that cannot be reactivated is an `Error::Validation` with the code `DOMAIN_REACTIVATION_UNAVAILABLE`. `StoreDomainData::dkim_selector_prefix` chooses the prefix of the two managed DKIM selectors (`acme` gives `acme1` and `acme2`); it cannot be changed after the domain is created:
+
+```rust,no_run
+# use lettermint::Lettermint;
+use lettermint::types::StoreDomainData;
+
+# async fn run(lettermint: Lettermint) -> lettermint::Result<()> {
+let domain = lettermint
+    .domains()
+    .create(&StoreDomainData {
+        domain: "acme.com".into(),
+        dkim_selector_prefix: Some(Some("acme".into())),
+        ..Default::default()
+    })
+    .await?;
+
+// Later, when the domain is inactive:
+let domain = lettermint.domains().retrieve(&domain.id, &Default::default()).await?;
+if let Some(Some(deactivated_at)) = &domain.deactivated_at {
+    println!("inactive since {deactivated_at}");
+    let reactivated = lettermint.domains().reactivate(&domain.id).await?;
+    for record in reactivated.data.dns_records.unwrap_or_default() {
+        println!("{} {} {}", record.r#type, record.hostname, record.content); // update these DNS records
+    }
+}
 # Ok(())
 # }
 ```

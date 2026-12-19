@@ -13,10 +13,11 @@ use lettermint::types::{
     ListTeamMembersQuery, ListWebhookDeliveriesQuery, MessageEventType, MessageStatus,
     ProjectAccessScope, ProjectTrackingDomainVerificationResponse, RbacPermission,
     RescheduleMessageRequest, ResendMessageRequest, RouteType, StoreDomainData,
-    StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData, UpdateInboundRuleRequest,
-    UpdateProjectTrackingDomainData, UpdateRouteData, UpdateRouteInboundSettingsData,
-    UpdateTeamApiTokenData, UpdateTeamInviteData, UpdateTeamInviteDataProjectAccess,
-    UpdateTeamRoleData,
+    StoreProjectApiTokenData, StoreRouteData, StoreTeamApiTokenData, StoreWebhookData,
+    UpdateInboundRuleRequest, UpdateProjectTrackingDomainData, UpdateRouteData,
+    UpdateRouteInboundSettingsData, UpdateTeamApiTokenData, UpdateTeamInviteData,
+    UpdateTeamInviteDataProjectAccess, UpdateTeamRoleData, UpdateWebhookData,
+    WebhookDeliveryStatus, WebhookEvent, WebhookScope,
 };
 use lettermint::{Error, SendOptions};
 use serde_json::{Value, json};
@@ -279,6 +280,129 @@ async fn dkim_methods_check_their_path_parameters_and_token() {
 }
 
 #[tokio::test]
+async fn reactivate_posts_without_a_body() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    let mut reactivated = dkim_domain("managed_cname", Value::Null);
+    reactivated["status_changed_at"] = json!("2026-12-19T10:00:00Z");
+    reactivated["deactivated_at"] = Value::Null;
+    reactivated["dns_records"] = json!([
+        dkim_record("lm1", "dkim_primary", "required"),
+        dkim_record("lm2", "dkim_secondary", "required"),
+    ]);
+    transport.reply(Reply::json(
+        200,
+        json!({"data": reactivated, "message": "Domain reactivated."}),
+    ));
+    let response = client.domains().reactivate("d/1").await.unwrap();
+    assert_eq!(response.message, "Domain reactivated.");
+    assert_eq!(response.data.id, "d1");
+    assert_eq!(
+        response.data.status_changed_at.as_deref(),
+        Some("2026-12-19T10:00:00Z")
+    );
+    assert_eq!(response.data.deactivated_at, Some(None));
+    let records = response.data.dns_records.unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].purpose, DnsRecordPurpose::DkimSecondary);
+    let request = transport.last();
+    assert_eq!(request.method, http::Method::POST);
+    assert_eq!(target(&request), "/domains/d%2F1/reactivate");
+    assert_team_auth(&request);
+    assert_eq!(request.body, None);
+    assert_eq!(header(&request, "content-type"), None);
+
+    // An active domain answers 200 and nothing changes.
+    transport.reply(Reply::json(
+        200,
+        json!({"data": domain("d1"), "message": "The domain is already active."}),
+    ));
+    let response = client.domains().reactivate("d1").await.unwrap();
+    assert_eq!(response.data.status_changed_at, None);
+    assert_eq!(response.data.deactivated_at, None);
+}
+
+#[tokio::test]
+async fn reactivate_errors_expose_the_code() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    transport.reply(Reply::json(
+        422,
+        json!({"error": {"code": "DOMAIN_REACTIVATION_UNAVAILABLE", "message": "This domain cannot be reactivated."}}),
+    ));
+    let error = client.domains().reactivate("d1").await.unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert_eq!(error.status(), Some(422));
+    assert_eq!(error.code(), Some("DOMAIN_REACTIVATION_UNAVAILABLE"));
+
+    transport.reply(Reply::json(
+        404,
+        json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "Not found."}}),
+    ));
+    let error = client.domains().reactivate("missing").await.unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+    assert_eq!(error.code(), Some("RESOURCE_NOT_FOUND"));
+
+    // Verifying the DNS records of an inactive domain is a conflict.
+    transport.reply(Reply::json(
+        409,
+        json!({"error": {"code": "DOMAIN_INACTIVE", "message": "Reactivate the domain first."}}),
+    ));
+    let error = client.domains().verify_dns_records("d1").await.unwrap_err();
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!(error.code(), Some("DOMAIN_INACTIVE"));
+}
+
+#[tokio::test]
+async fn reactivate_checks_its_path_parameter_and_token() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    for id in ["", ".", ".."] {
+        let error = client.domains().reactivate(id).await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{id:?}: {error:?}");
+        assert!(error.to_string().contains("`domain_id`"), "{error}");
+    }
+
+    let error = sending_client(&transport)
+        .domains()
+        .reactivate("d1")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("team_token"), "{error}");
+    assert_eq!(transport.count(), 0);
+}
+
+#[tokio::test]
+async fn domains_expose_when_they_became_inactive() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+    let mut inactive = domain("d1");
+    inactive["deactivated_at"] = json!("2026-12-01T00:00:00Z");
+    transport.reply(page(json!([inactive.clone(), domain("d2")]), None));
+    let page = client.domains().list(&Default::default()).await.unwrap();
+    assert_eq!(
+        page.data[0].deactivated_at,
+        Some(Some("2026-12-01T00:00:00Z".into()))
+    );
+    assert_eq!(page.data[1].deactivated_at, None);
+
+    inactive["dkim_selector_prefix"] = json!("acme");
+    transport.reply(Reply::json(200, inactive));
+    let domain = client
+        .domains()
+        .retrieve("d1", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        domain.deactivated_at,
+        Some(Some("2026-12-01T00:00:00Z".into()))
+    );
+    assert_eq!(domain.dkim_selector_prefix.as_deref(), Some("acme"));
+}
+
+#[tokio::test]
 async fn bodies_queries_and_text_responses() {
     let transport = MockTransport::new();
     let client = team_client(&transport);
@@ -288,12 +412,30 @@ async fn bodies_queries_and_text_responses() {
         .domains()
         .create(&StoreDomainData {
             domain: "d2.example.com".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
     assert_eq!(
         body_json(&transport.last()),
         json!({"domain": "d2.example.com"})
+    );
+
+    let mut created = domain("d2");
+    created["dkim_selector_prefix"] = json!("acme");
+    transport.reply(Reply::json(201, created));
+    let created = client
+        .domains()
+        .create(&StoreDomainData {
+            domain: "d2.example.com".into(),
+            dkim_selector_prefix: Some(Some("acme".into())),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.dkim_selector_prefix.as_deref(), Some("acme"));
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"domain": "d2.example.com", "dkim_selector_prefix": "acme"})
     );
 
     transport.reply(Reply::json(200, domain("d2")));
@@ -525,6 +667,83 @@ async fn iterate_stops_on_a_repeated_cursor_and_requests_lazily() {
     assert_eq!(domains.next().await.unwrap().unwrap().id, "d2");
     assert!(domains.next().await.is_none());
     assert_eq!(transport.count(), 2);
+}
+
+fn webhook(id: &str, scope: &str) -> Value {
+    json!({"id": id, "scope": scope, "project_ids": ["p1"], "route_ids": [], "route_id": null, "name": "Hook", "url": "https://hooks.example.test/lm", "has_basic_auth": false, "events": ["message.delivered"], "enabled": true, "include_machine_events": false, "delivery_mode_filter": "all", "last_called_at": null, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:00Z"})
+}
+
+#[tokio::test]
+async fn webhooks_send_and_decode_the_exclusion_scopes() {
+    let transport = MockTransport::new();
+    let client = team_client(&transport);
+
+    let mut created = webhook("w1", "except_projects");
+    created["secret"] = json!("secret-value");
+    transport.reply(Reply::json(
+        201,
+        json!({"data": created, "message": "Webhook created."}),
+    ));
+    let created = client
+        .webhooks()
+        .create(&StoreWebhookData {
+            name: "Hook".into(),
+            url: "https://hooks.example.test/lm".into(),
+            events: vec![WebhookEvent::MessageDelivered],
+            scope: Some(Some(WebhookScope::ExceptProjects)),
+            project_ids: Some(vec!["p1".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.data.scope, WebhookScope::ExceptProjects);
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"name": "Hook", "url": "https://hooks.example.test/lm", "events": ["message.delivered"], "scope": "except_projects", "project_ids": ["p1"]})
+    );
+
+    transport.reply(Reply::json(
+        200,
+        json!({"data": webhook("w1", "except_routes"), "message": "Webhook updated."}),
+    ));
+    let updated = client
+        .webhooks()
+        .update(
+            "w1",
+            &UpdateWebhookData {
+                scope: Some(WebhookScope::ExceptRoutes),
+                route_ids: Some(vec!["r1".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.data.scope, WebhookScope::ExceptRoutes);
+    assert_eq!(
+        body_json(&transport.last()),
+        json!({"scope": "except_routes", "route_ids": ["r1"]})
+    );
+
+    transport.reply(Reply::json(200, webhook("w1", "except_projects")));
+    let retrieved = client.webhooks().retrieve("w1").await.unwrap();
+    assert_eq!(retrieved.scope, WebhookScope::ExceptProjects);
+}
+
+#[tokio::test]
+async fn deliveries_decode_the_connection_error_status() {
+    let transport = MockTransport::new();
+    let mut delivery = delivery_detail(None);
+    delivery["status"] = json!("connection_error");
+    delivery["http_status_code"] = Value::Null;
+    transport.reply(Reply::json(200, delivery));
+    let delivery = team_client(&transport)
+        .webhooks()
+        .deliveries()
+        .retrieve("w1", "x1")
+        .await
+        .unwrap();
+    assert_eq!(delivery.status, WebhookDeliveryStatus::ConnectionError);
+    assert_eq!(delivery.http_status_code, None);
 }
 
 #[tokio::test]

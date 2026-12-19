@@ -2,8 +2,8 @@ mod common;
 
 use common::*;
 use lettermint::types::{
-    MessageTagInput, SandboxResult, SendBatchMailItem, SendMailRequest, SendMailRequestSettings,
-    TlsPolicy,
+    IdempotencyConflictDetails, IdempotencyConflictReason, IdempotencyError, MessageTagInput,
+    SandboxResult, SendBatchMailItem, SendMailRequest, SendMailRequestSettings, TlsPolicy,
 };
 use lettermint::{Attachment, Error, SendOptions};
 use serde_json::json;
@@ -461,6 +461,33 @@ async fn batch_conflicts_and_partial_failures_expose_the_details() {
         details["accepted"],
         json!([{"index": 0, "message_id": "m1"}])
     );
+}
+
+#[tokio::test]
+async fn idempotency_conflicts_decode_into_the_generated_types() {
+    let transport = MockTransport::new();
+    transport.reply(Reply::json(
+        409,
+        json!({"message": "A request with this key is still being processed.", "error": {"code": "IDEMPOTENCY_CONFLICT", "message": "A request with this key is still being processed.", "details": {"reason": "concurrent_idempotent_requests", "outcome_unknown": false}}}),
+    ));
+    let error = sending_client(&transport)
+        .emails()
+        .send(&minimal(), SendOptions::new().idempotency_key("order-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!(error.code(), Some("IDEMPOTENCY_CONFLICT"));
+    let api_error = error.api_error().unwrap();
+    let details: IdempotencyConflictDetails =
+        serde_json::from_value(api_error.details().unwrap().clone()).unwrap();
+    assert_eq!(
+        details.reason,
+        IdempotencyConflictReason::ConcurrentIdempotentRequests
+    );
+    assert!(!details.outcome_unknown);
+    let body: IdempotencyError = serde_json::from_value(api_error.body().unwrap().clone()).unwrap();
+    assert_eq!(body.error.code, "IDEMPOTENCY_CONFLICT");
+    assert_eq!(body.error.details, Some(details));
 }
 
 #[tokio::test]
