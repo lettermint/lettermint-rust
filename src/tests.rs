@@ -242,6 +242,7 @@ async fn every_operation_is_reachable() {
     let _ = webhooks.update("w", &Default::default()).await;
     let _ = webhooks.delete("w").await;
     let _ = webhooks.test("w").await;
+    let _ = webhooks.test_with("w", &Default::default()).await;
     let _ = webhooks.regenerate_secret("w").await;
     let deliveries = webhooks.deliveries();
     let _ = deliveries.list("w", &Default::default()).await;
